@@ -168,11 +168,12 @@ async function allPages<T>(
   name: string,
   args: Record<string, unknown>,
   parseItem: (value: unknown) => T,
+  pageSize = 100,
 ) {
   const output: T[] = [];
   let pageNum = 1;
   while (true) {
-    const raw = await callJson(client, name, { ...args, pageNum, pageSize: 100 });
+    const raw = await callJson(client, name, { ...args, pageNum, pageSize });
     const page = listResponseSchema.parse(raw);
     output.push(...page.list.map(parseItem));
     if (output.length >= page.total || page.list.length === 0) break;
@@ -241,56 +242,185 @@ export function loadPtraceWorkitemRelations(id: string, productId: string, paren
   });
 }
 
-export async function loadPtracePayload(onAuthorizationStarted?: () => void): Promise<PtracePayload> {
-  const session = await connectPtraceMcp(onAuthorizationStarted);
+export interface PtraceSyncOptions {
+  /** Real payload to refresh incrementally. A full sync runs when it lacks a full-sync baseline or cannot be merged safely. */
+  incrementalFrom?: PtracePayload | null;
+}
+
+/** Incremental syncs re-read at most this many workitems that left the open set; more than this runs a full sync. */
+export const MAX_RECHECKED_WORKITEMS = 20;
+
+const workitemIdSchema = z.object({ id: z.string() });
+
+function loadProducts(client: Client) {
+  return allPages<PtraceProduct>(
+    client,
+    "ptrace_product_list",
+    { perspective: "mine", tracked: 1, withWorkitemStats: true },
+    (value) => productSchema.parse(value) as PtraceProduct,
+  );
+}
+
+function loadWorkitems(client: Client, productId: string, openOnly: boolean) {
+  return allPages<PtraceWorkitem>(
+    client,
+    "ptrace_workitem_list",
+    openOnly ? { productId, view: "full", openOnly: true } : { productId, view: "full" },
+    parsePtraceWorkitem,
+  );
+}
+
+async function loadSprints(client: Client, productId: string): Promise<PtraceSprint[]> {
   try {
-    const products = await allPages<PtraceProduct>(
-      session.client,
-      "ptrace_product_list",
-      { perspective: "mine", tracked: 1, withWorkitemStats: true },
-      (value) => productSchema.parse(value) as PtraceProduct,
-    );
-    const [workitemsByProject, sprintsByProject] = await Promise.all([
-      Promise.all(
-        products.map((product) =>
-          allPages<PtraceWorkitem>(
-            session.client,
-            "ptrace_workitem_list",
-            { productId: product.id, view: "full" },
-            parsePtraceWorkitem,
-          ),
-        ),
-      ),
-      Promise.all(
-        products.map(async (product) => {
-          try {
-            const raw = await callJson(session.client, "ptrace_sprint_list", { productId: product.id });
-            return z.array(sprintSchema).parse(raw).map<PtraceSprint>((sprint) => ({
-              ...sprint,
-              productId: product.id,
-            }));
-          } catch {
-            return [];
-          }
-        }),
-      ),
-    ]);
-    const workitems = workitemsByProject.flat();
-    const sprints = sprintsByProject.flat();
-    const typeIds = [...new Set(workitems.map((item) => item.typeId).filter((typeId): typeId is string => Boolean(typeId)))];
-    const workitemStatuses = (await Promise.all(
-      typeIds.map(async (typeId) => {
-        const raw = await callJson(session.client, "ptrace_workitem_statuses", { typeId });
-        return z.array(workitemStatusSchema).parse(raw) as PtraceWorkitemStatus[];
-      }),
-    )).flat();
-    return {
-      products,
-      workitems,
-      sprints,
-      workitemStatuses,
-      syncedAt: new Date().toISOString(),
-    };
+    const raw = await callJson(client, "ptrace_sprint_list", { productId });
+    return z.array(sprintSchema).parse(raw).map<PtraceSprint>((sprint) => ({ ...sprint, productId }));
+  } catch {
+    return [];
+  }
+}
+
+// ptrace decides which workitems are open. The IDs load one product at a time before the full sweep, so a
+// workitem that closes during the sweep stays in the set and the next incremental sync re-reads it.
+// When any product fails, the set stays unknown and the next scheduled sync is a full sync.
+async function loadOpenWorkitemIds(client: Client, products: PtraceProduct[]): Promise<string[] | undefined> {
+  const ids: string[] = [];
+  try {
+    for (const product of products) {
+      ids.push(...await allPages(
+        client,
+        "ptrace_workitem_list",
+        { productId: product.id, view: "summary", openOnly: true },
+        (value) => workitemIdSchema.parse(value).id,
+        500,
+      ));
+    }
+    return ids;
+  } catch {
+    return undefined;
+  }
+}
+
+// Status lists are loaded for workitem types without a known list; known lists are reused.
+async function loadStatuses(client: Client, workitems: PtraceWorkitem[], known: PtraceWorkitemStatus[] = []) {
+  const typeIds = new Set(workitems.map((item) => item.typeId).filter((typeId): typeId is string => Boolean(typeId)));
+  const knownTypeIds = new Set(known.map((status) => status.typeId));
+  const loaded = await Promise.all(
+    [...typeIds].filter((typeId) => !knownTypeIds.has(typeId)).map(async (typeId) => {
+      const raw = await callJson(client, "ptrace_workitem_statuses", { typeId });
+      return z.array(workitemStatusSchema).parse(raw) as PtraceWorkitemStatus[];
+    }),
+  );
+  return [...known.filter((status) => typeIds.has(status.typeId)), ...loaded.flat()];
+}
+
+async function loadFullPayload(client: Client): Promise<PtracePayload> {
+  const products = await loadProducts(client);
+  const openWorkitemIds = await loadOpenWorkitemIds(client, products);
+  const [workitemsByProject, sprintsByProject] = await Promise.all([
+    Promise.all(products.map((product) => loadWorkitems(client, product.id, false))),
+    Promise.all(products.map((product) => loadSprints(client, product.id))),
+  ]);
+  const workitems = workitemsByProject.flat();
+  const workitemStatuses = await loadStatuses(client, workitems);
+  const syncedAt = new Date().toISOString();
+  return {
+    products,
+    workitems,
+    sprints: sprintsByProject.flat(),
+    workitemStatuses,
+    syncedAt,
+    fullSyncedAt: syncedAt,
+    openWorkitemIds,
+  };
+}
+
+// Open workitems of every known product replace their previous rows. Workitems that left the open set
+// since the previous sync, and workitems returned by more than one product's open list, are re-read one
+// at a time; each re-read row is kept when its current product is tracked. Rows of products no longer
+// tracked are dropped. A new product, more than MAX_RECHECKED_WORKITEMS re-reads, or a failed re-read
+// returns null so the caller runs a full sync.
+async function loadIncrementalPayload(
+  client: Client,
+  previous: PtracePayload,
+  previousOpenIds: string[],
+  fullSyncedAt: string,
+): Promise<PtracePayload | null> {
+  const products = await loadProducts(client);
+  const knownProductIds = new Set(previous.products.map((product) => product.id));
+  if (products.some((product) => !knownProductIds.has(product.id))) return null;
+  const productIds = new Set(products.map((product) => product.id));
+
+  const [openByProject, sprintsByProject] = await Promise.all([
+    Promise.all(products.map((product) => loadWorkitems(client, product.id, true))),
+    Promise.all(products.map((product) => loadSprints(client, product.id))),
+  ]);
+  const openRows = openByProject.flat();
+  const openIds = new Set<string>();
+  const repeatedOpenIds = new Set<string>();
+  for (const item of openRows) {
+    if (openIds.has(item.id)) repeatedOpenIds.add(item.id);
+    openIds.add(item.id);
+  }
+  const recheckIds = [
+    ...[...new Set(previousOpenIds)].filter((id) => !openIds.has(id)),
+    ...repeatedOpenIds,
+  ];
+  if (recheckIds.length > MAX_RECHECKED_WORKITEMS) return null;
+
+  const updates = new Map<string, PtraceWorkitem>();
+  for (const item of openRows) updates.set(item.id, item);
+  for (const id of recheckIds) {
+    try {
+      const item = parsePtraceWorkitem(await callJson(client, "ptrace_workitem_get", { id }));
+      if (item.id !== id) return null;
+      updates.set(id, item);
+    } catch {
+      return null;
+    }
+  }
+
+  const workitems: PtraceWorkitem[] = [];
+  const merged = new Set<string>();
+  for (const item of previous.workitems) {
+    if (merged.has(item.id)) continue;
+    merged.add(item.id);
+    const current = updates.get(item.id) || item;
+    updates.delete(item.id);
+    if (productIds.has(current.productId)) workitems.push(current);
+  }
+  for (const item of updates.values()) {
+    if (productIds.has(item.productId)) workitems.push(item);
+  }
+
+  const workitemStatuses = await loadStatuses(client, workitems, previous.workitemStatuses);
+  return {
+    products,
+    workitems,
+    sprints: sprintsByProject.flat(),
+    workitemStatuses,
+    syncedAt: new Date().toISOString(),
+    fullSyncedAt,
+    openWorkitemIds: [...openIds],
+  };
+}
+
+export async function loadPtracePayload(
+  onAuthorizationStarted?: () => void,
+  options: PtraceSyncOptions = {},
+): Promise<PtracePayload> {
+  // An interactive authorization may switch the ptrace account, so it always establishes a full baseline.
+  let authorizationStarted = false;
+  const session = await connectPtraceMcp(() => {
+    authorizationStarted = true;
+    onAuthorizationStarted?.();
+  });
+  try {
+    const previous = authorizationStarted ? null : options.incrementalFrom;
+    if (previous?.openWorkitemIds && previous.fullSyncedAt) {
+      const payload = await loadIncrementalPayload(session.client, previous, previous.openWorkitemIds, previous.fullSyncedAt);
+      if (payload) return payload;
+    }
+    return await loadFullPayload(session.client);
   } finally {
     await session.client.close().catch(() => undefined);
   }

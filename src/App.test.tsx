@@ -11,6 +11,7 @@ import { MyWorkitems } from "./components/MyWorkitems";
 import { WorkItemRichText, richTextImages } from "./components/WorkItemRichText";
 import { buildDashboardSnapshot } from "./features/dashboard/dashboardMapper";
 import { isAutoSyncTime, millisecondsUntilNextAutoSync, useDashboard } from "./features/dashboard/useDashboard";
+import type { PtraceSyncOptions } from "./mcp/ptraceApi";
 import type { DashboardItem, PtracePayload, PtraceWorkitem, PtraceWorkitemComment, PtraceWorkitemActivityFeed, PtraceWorkitemRelations } from "./features/dashboard/types";
 
 const {
@@ -27,7 +28,7 @@ const {
   clearStoredSessionMock,
 } = vi.hoisted(() => ({
   testClock: { now: "2026-08-11T10:00:00+08:00" },
-  loadPtracePayloadMock: vi.fn<(onAuthorizationStarted?: () => void) => Promise<PtracePayload>>(async () => ({
+  loadPtracePayloadMock: vi.fn<(onAuthorizationStarted?: () => void, options?: PtraceSyncOptions) => Promise<PtracePayload>>(async () => ({
     products: [],
     workitems: [],
     syncedAt: "2026-08-10T12:00:00+08:00",
@@ -1373,6 +1374,126 @@ describe("PtraceDesk core interactions", () => {
       expect(loadPtracePayloadMock).toHaveBeenCalledTimes(2);
       expect(sendNotificationMock).toHaveBeenCalledExactlyOnceWith({ title: "同事 给你指派了工单", body: "通知验证项目 · PT-6001 新指派任务" });
       expect(result.current.state).toBe("ready");
+    } finally {
+      unmount();
+      timer.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes scheduled syncs incrementally after today's full sync and keeps launch, manual and next-day syncs full", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 8, 9, 9, 14, 0));
+    testClock.now = "2026-09-09T09:14:00+08:00";
+    const callbacks: Array<() => Promise<void>> = [];
+    const originalSetTimeout = window.setTimeout.bind(window);
+    const timer = vi.spyOn(window, "setTimeout").mockImplementation((handler, delay, ...args) => {
+      if (typeof handler === "function" && typeof delay === "number" && delay >= 60_000) {
+        callbacks.push(handler as () => Promise<void>);
+        return -callbacks.length as unknown as ReturnType<typeof window.setTimeout>;
+      }
+      return originalSetTimeout(handler, delay, ...args) as unknown as ReturnType<typeof window.setTimeout>;
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: { invoke: vi.fn(async () => "session-fixture") } });
+    hasStoredSessionMock.mockResolvedValue(true);
+    window.localStorage.setItem("ptracedesk-identity-v1", "user-me");
+    const fullSyncedAt = new Date(2026, 8, 9, 9, 14, 0).toISOString();
+    const fullPayload: PtracePayload = {
+      products: [{ id: "project-a", name: "增量验证项目" }],
+      workitems: [{ id: "mine", productId: "project-a", subject: "我的任务", assignedToId: "user-me", creatorId: "user-me" }],
+      syncedAt: fullSyncedAt,
+      fullSyncedAt,
+      openWorkitemIds: ["mine"],
+    };
+    const incrementalPayload: PtracePayload = { ...fullPayload, syncedAt: new Date(2026, 8, 9, 9, 15, 0).toISOString() };
+    loadPtracePayloadMock.mockResolvedValueOnce(fullPayload).mockResolvedValueOnce(incrementalPayload)
+      .mockResolvedValueOnce(fullPayload).mockResolvedValueOnce(fullPayload);
+    const incrementalFrom = (call: number) => loadPtracePayloadMock.mock.calls[call][1]?.incrementalFrom ?? null;
+    const runScheduled = async () => {
+      await act(async () => { await callbacks[callbacks.length - 1](); });
+    };
+    const { result, unmount } = renderHook(() => useDashboard());
+    try {
+      await waitFor(() => expect(result.current.mode).toBe("live"));
+      expect(loadPtracePayloadMock).toHaveBeenCalledTimes(1);
+      expect(incrementalFrom(0)).toBeNull();
+
+      vi.setSystemTime(new Date(2026, 8, 9, 9, 15, 0));
+      await runScheduled();
+      expect(loadPtracePayloadMock).toHaveBeenCalledTimes(2);
+      expect(incrementalFrom(1)).toEqual(fullPayload);
+
+      await act(async () => { await result.current.sync(); });
+      expect(loadPtracePayloadMock).toHaveBeenCalledTimes(3);
+      expect(incrementalFrom(2)).toBeNull();
+
+      vi.setSystemTime(new Date(2026, 8, 10, 9, 0, 0));
+      await runScheduled();
+      expect(loadPtracePayloadMock).toHaveBeenCalledTimes(4);
+      expect(incrementalFrom(3)).toBeNull();
+      expect(result.current.state).toBe("ready");
+    } finally {
+      unmount();
+      timer.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps scheduled syncs full after an interactive authorization until a full sync succeeds", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 8, 9, 9, 14, 0));
+    testClock.now = "2026-09-09T09:14:00+08:00";
+    const callbacks: Array<() => Promise<void>> = [];
+    const originalSetTimeout = window.setTimeout.bind(window);
+    const timer = vi.spyOn(window, "setTimeout").mockImplementation((handler, delay, ...args) => {
+      if (typeof handler === "function" && typeof delay === "number" && delay >= 60_000) {
+        callbacks.push(handler as () => Promise<void>);
+        return -callbacks.length as unknown as ReturnType<typeof window.setTimeout>;
+      }
+      return originalSetTimeout(handler, delay, ...args) as unknown as ReturnType<typeof window.setTimeout>;
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: { invoke: vi.fn(async () => "session-fixture") } });
+    hasStoredSessionMock.mockResolvedValue(true);
+    window.localStorage.setItem("ptracedesk-identity-v1", "user-me");
+    const fullSyncedAt = new Date(2026, 8, 9, 9, 14, 0).toISOString();
+    const fullPayload: PtracePayload = {
+      products: [{ id: "project-a", name: "授权验证项目" }],
+      workitems: [{ id: "mine", productId: "project-a", subject: "我的任务", assignedToId: "user-me", creatorId: "user-me" }],
+      syncedAt: fullSyncedAt,
+      fullSyncedAt,
+      openWorkitemIds: ["mine"],
+    };
+    const nextFullSyncedAt = new Date(2026, 8, 9, 9, 45, 0).toISOString();
+    const nextFullPayload: PtracePayload = { ...fullPayload, syncedAt: nextFullSyncedAt, fullSyncedAt: nextFullSyncedAt };
+    loadPtracePayloadMock
+      .mockResolvedValueOnce(fullPayload)
+      .mockImplementationOnce(async (onAuthorizationStarted) => {
+        onAuthorizationStarted?.();
+        throw new Error("新账号同步失败");
+      })
+      .mockResolvedValueOnce(nextFullPayload)
+      .mockResolvedValueOnce(nextFullPayload);
+    const incrementalFrom = (call: number) => loadPtracePayloadMock.mock.calls[call][1]?.incrementalFrom ?? null;
+    const runScheduled = async (minute: number) => {
+      vi.setSystemTime(new Date(2026, 8, 9, 9, minute, 0));
+      await act(async () => { await callbacks[callbacks.length - 1](); });
+    };
+    const { result, unmount } = renderHook(() => useDashboard());
+    try {
+      await waitFor(() => expect(result.current.mode).toBe("live"));
+
+      await runScheduled(15);
+      expect(loadPtracePayloadMock).toHaveBeenCalledTimes(2);
+      expect(incrementalFrom(1)).toEqual(fullPayload);
+      expect(result.current.state).toBe("error");
+
+      await runScheduled(30);
+      expect(loadPtracePayloadMock).toHaveBeenCalledTimes(3);
+      expect(incrementalFrom(2)).toBeNull();
+
+      await runScheduled(45);
+      expect(loadPtracePayloadMock).toHaveBeenCalledTimes(4);
+      expect(incrementalFrom(3)).toEqual(nextFullPayload);
     } finally {
       unmount();
       timer.mockRestore();

@@ -139,6 +139,10 @@ export interface PtracePayload {
   sprints?: PtraceSprint[];
   workitemStatuses?: PtraceWorkitemStatus[];
   syncedAt: string;
+  /** Time of the latest sync that loaded every workitem of every tracked product. */
+  fullSyncedAt?: string;
+  /** IDs that ptrace reported as open (`openOnly`) during the latest sync; incremental syncs re-check those that drop out. */
+  openWorkitemIds?: string[];
 }
 
 export interface AssigneeOption {

@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { dashboardErrorMessage } from "../features/dashboard/useDashboard";
-import { loadPtraceWorkitem, parsePtraceWorkitem, parsePtraceWorkitemDetail, loadPtraceWorkitemComments, loadPtraceWorkitemActivities, loadPtraceWorkitemRelations } from "./ptraceApi";
+import type { PtracePayload } from "../features/dashboard/types";
+import { canSyncIncrementally } from "../features/dashboard/useDashboard";
+import { loadPtracePayload, loadPtraceWorkitem, parsePtraceWorkitem, parsePtraceWorkitemDetail, loadPtraceWorkitemComments, loadPtraceWorkitemActivities, loadPtraceWorkitemRelations } from "./ptraceApi";
 
 const { callToolMock, closeMock, connectMock, hasSessionMock } = vi.hoisted(() => {
   const callToolMock = vi.fn();
@@ -60,6 +62,208 @@ describe("ptrace desktop integration guardrails", () => {
     expect(feed.items[0].rawFields.metadata).toEqual({ note: "source" });
     expect(feed.statuses).toEqual([]);
     expect(closeMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe("full and incremental workitem sync", () => {
+    interface FixtureRow { id: string; productId: string; subject: string; typeId?: string; open: boolean }
+    const text = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+    const row = (id: string, productId: string, subject: string, open: boolean, typeId = "t1"): FixtureRow => ({ id, productId, subject, typeId, open });
+
+    const traffic = { inFlight: 0, peak: 0 };
+    function mockServer(
+      products: string[],
+      rows: FixtureRow[],
+      options: { failGet?: string; failOpenIds?: boolean; currentRows?: Record<string, FixtureRow> } = {},
+    ) {
+      traffic.inFlight = 0;
+      traffic.peak = 0;
+      callToolMock.mockImplementation(async (request) => {
+        traffic.inFlight += 1;
+        traffic.peak = Math.max(traffic.peak, traffic.inFlight);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          return respond(request);
+        } finally {
+          traffic.inFlight -= 1;
+        }
+      });
+      function respond({ name, arguments: args }: { name: string; arguments: Record<string, unknown> }) {
+        if (name === "ptrace_product_list") return text({ total: products.length, list: products.map((id) => ({ id, name: `项目 ${id}` })) });
+        if (name === "ptrace_sprint_list") return text([]);
+        if (name === "ptrace_workitem_statuses") return text([{ id: `${args.typeId}-s`, typeId: args.typeId, code: "todo", name: "待办" }]);
+        if (name === "ptrace_workitem_get") {
+          const found = options.currentRows?.[args.id as string] || rows.find((item) => item.id === args.id);
+          if (!found || options.failGet === args.id) throw new Error("not found");
+          return text(found);
+        }
+        if (name === "ptrace_workitem_list") {
+          if (args.view === "summary" && options.failOpenIds) throw new Error("open ids failed");
+          const matched = rows.filter((item) => item.productId === args.productId && (!args.openOnly || item.open));
+          const start = ((args.pageNum as number) - 1) * (args.pageSize as number);
+          const list = matched.slice(start, start + (args.pageSize as number));
+          return text({ total: matched.length, list: args.view === "summary" ? list.map(({ id }) => ({ id })) : list });
+        }
+        throw new Error(`unexpected tool ${name}`);
+      }
+    }
+    const listCalls = () => callToolMock.mock.calls
+      .map(([request]) => request)
+      .filter((request) => request.name === "ptrace_workitem_list");
+    const fullListCalls = () => listCalls().filter((request) => request.arguments.view === "full" && !request.arguments.openOnly);
+
+    const previous: PtracePayload = {
+      products: [{ id: "A", name: "项目 A" }, { id: "B", name: "项目 B" }],
+      workitems: [
+        { id: "a1", productId: "A", subject: "a1 旧标题", typeId: "t1" },
+        { id: "a2", productId: "A", subject: "a2 已完成", typeId: "t1" },
+        { id: "a3", productId: "A", subject: "a3 进行中", typeId: "t1" },
+        { id: "b1", productId: "B", subject: "b1 进行中", typeId: "t1" },
+      ],
+      workitemStatuses: [{ id: "t1-cached", typeId: "t1", code: "todo", name: "待办" }],
+      syncedAt: "2026-12-01T01:00:00.000Z",
+      fullSyncedAt: "2026-12-01T01:00:00.000Z",
+      openWorkitemIds: ["a1", "a3", "b1"],
+    };
+
+    it("records the full-sync time and the ptrace open set during a full sync", async () => {
+      mockServer(["A"], [row("a1", "A", "a1", true), row("a2", "A", "a2", false)]);
+
+      const payload = await loadPtracePayload();
+
+      expect(payload.workitems.map((item) => item.id)).toEqual(["a1", "a2"]);
+      expect(payload.fullSyncedAt).toBe(payload.syncedAt);
+      expect(payload.openWorkitemIds).toEqual(["a1"]);
+      expect(callToolMock).toHaveBeenCalledWith({ name: "ptrace_workitem_list", arguments: { productId: "A", view: "summary", openOnly: true, pageNum: 1, pageSize: 500 } });
+      expect(closeMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads the open set before the workitem rows and keeps full-sync concurrency at two requests per product", async () => {
+      mockServer(["A", "B", "C"], [row("a1", "A", "a1", true), row("b1", "B", "b1", false), row("c1", "C", "c1", true)]);
+
+      const payload = await loadPtracePayload();
+
+      const calls = listCalls();
+      const lastOpenIdCall = calls.map((request) => request.arguments.view).lastIndexOf("summary");
+      const firstRowCall = calls.findIndex((request) => request.arguments.view === "full");
+      expect(lastOpenIdCall).toBeLessThan(firstRowCall);
+      expect(traffic.peak).toBeLessThanOrEqual(6);
+      expect(payload.openWorkitemIds).toEqual(["a1", "c1"]);
+    });
+
+    it("completes a full sync with an unknown open set when the open IDs cannot be loaded", async () => {
+      mockServer(["A"], [row("a1", "A", "a1", true)], { failOpenIds: true });
+
+      const payload = await loadPtracePayload();
+
+      expect(payload.workitems.map((item) => item.id)).toEqual(["a1"]);
+      expect(payload.openWorkitemIds).toBeUndefined();
+      expect(canSyncIncrementally(payload, new Date(payload.syncedAt))).toBe(false);
+    });
+
+    it("refreshes open rows, re-reads workitems that left the open set, and keeps closed rows", async () => {
+      mockServer(["A", "B"], [
+        row("a1", "A", "a1 新标题", true),
+        row("a2", "A", "a2 已完成", false),
+        row("a3", "A", "a3 刚完成", false),
+        row("a4", "A", "a4 新工单", true, "t2"),
+        row("b1", "B", "b1 进行中", true),
+      ]);
+
+      const payload = await loadPtracePayload(undefined, { incrementalFrom: previous });
+
+      expect(payload.workitems.map((item) => [item.id, item.subject])).toEqual([
+        ["a1", "a1 新标题"], ["a2", "a2 已完成"], ["a3", "a3 刚完成"], ["b1", "b1 进行中"], ["a4", "a4 新工单"],
+      ]);
+      expect(payload.openWorkitemIds).toEqual(["a1", "a4", "b1"]);
+      expect(payload.fullSyncedAt).toBe(previous.fullSyncedAt);
+      expect(payload.syncedAt).not.toBe(previous.syncedAt);
+      expect(fullListCalls()).toEqual([]);
+      expect(listCalls().every((request) => request.arguments.openOnly === true)).toBe(true);
+      const getCalls = callToolMock.mock.calls.filter(([request]) => request.name === "ptrace_workitem_get");
+      expect(getCalls.map(([request]) => request.arguments.id)).toEqual(["a3"]);
+      const statusCalls = callToolMock.mock.calls.filter(([request]) => request.name === "ptrace_workitem_statuses");
+      expect(statusCalls.map(([request]) => request.arguments.typeId)).toEqual(["t2"]);
+      expect(payload.workitemStatuses?.map((status) => status.id)).toEqual(["t1-cached", "t2-s"]);
+      expect(closeMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("re-reads open workitems of untracked products and keeps only those now in tracked products", async () => {
+      const withMovedItem: PtracePayload = {
+        ...previous,
+        workitems: [...previous.workitems, { id: "b2", productId: "B", subject: "b2 进行中", typeId: "t1" }],
+        openWorkitemIds: [...previous.openWorkitemIds!, "b2"],
+      };
+      mockServer(["A"], [
+        row("a1", "A", "a1", true), row("a2", "A", "a2", false), row("a3", "A", "a3", true),
+        row("b1", "B", "b1", true), row("b2", "A", "b2 迁到 A 后完成", false),
+      ]);
+
+      const payload = await loadPtracePayload(undefined, { incrementalFrom: withMovedItem });
+
+      expect(payload.products.map((product) => product.id)).toEqual(["A"]);
+      expect(payload.workitems.map((item) => [item.id, item.productId])).toEqual([["a1", "A"], ["a2", "A"], ["a3", "A"], ["b2", "A"]]);
+      const getCalls = callToolMock.mock.calls.filter(([request]) => request.name === "ptrace_workitem_get");
+      expect(getCalls.map(([request]) => request.arguments.id)).toEqual(["b1", "b2"]);
+    });
+
+    it("re-reads a workitem returned by more than one project's open list", async () => {
+      mockServer(["B", "A"], [
+        row("a1", "A", "a1", true), row("a3", "A", "a3", true), row("b1", "B", "b1", true),
+        row("m1", "A", "m1 迁移前", true), row("m1", "B", "m1 迁移前", true),
+      ], { currentRows: { m1: row("m1", "B", "m1 迁到 B", true) } });
+
+      const payload = await loadPtracePayload(undefined, { incrementalFrom: previous });
+
+      expect(payload.workitems.filter((item) => item.id === "m1").map((item) => [item.productId, item.subject])).toEqual([["B", "m1 迁到 B"]]);
+      const getCalls = callToolMock.mock.calls.filter(([request]) => request.name === "ptrace_workitem_get");
+      expect(getCalls.map(([request]) => request.arguments.id)).toEqual(["m1"]);
+    });
+
+    it("runs a full sync when the scheduled sync needs interactive authorization", async () => {
+      connectMock.mockImplementationOnce((async (onAuthorizationStarted?: () => void) => {
+        onAuthorizationStarted?.();
+        return { client: { callTool: callToolMock, close: closeMock } };
+      }) as never);
+      mockServer(["A", "B"], [row("a1", "A", "a1", true), row("a2", "A", "a2", false), row("a3", "A", "a3", false), row("b1", "B", "b1", true)]);
+      const authorizationStarted = vi.fn();
+
+      const payload = await loadPtracePayload(authorizationStarted, { incrementalFrom: previous });
+
+      expect(authorizationStarted).toHaveBeenCalledTimes(1);
+      expect(fullListCalls().map((request) => request.arguments.productId)).toEqual(["A", "B"]);
+      expect(payload.fullSyncedAt).toBe(payload.syncedAt);
+      expect(payload.workitems.map((item) => item.id)).toEqual(["a1", "a2", "a3", "b1"]);
+    });
+
+    it.each([
+      ["a new tracked product appears", ["A", "B", "C"], {}, previous],
+      ["a re-read fails", ["A", "B"], { failGet: "a3" }, previous],
+      ["more than 20 workitems left the open set", ["A", "B"], {}, {
+        ...previous,
+        openWorkitemIds: [...previous.openWorkitemIds!, ...Array.from({ length: 20 }, (_, index) => `gone-${index}`)],
+      }],
+      ["the previous payload has no open set", ["A", "B"], {}, { ...previous, openWorkitemIds: undefined }],
+    ] as Array<[string, string[], { failGet?: string }, PtracePayload]>)("runs a full sync when %s", async (_case, products, options, incrementalFrom) => {
+      mockServer([...products], [
+        row("a1", "A", "a1", true), row("a2", "A", "a2", false), row("a3", "A", "a3", false), row("b1", "B", "b1", true), row("c1", "C", "c1", true),
+      ], options);
+
+      const payload = await loadPtracePayload(undefined, { incrementalFrom });
+
+      expect(fullListCalls().map((request) => request.arguments.productId)).toEqual([...products]);
+      expect(payload.fullSyncedAt).toBe(payload.syncedAt);
+      expect(payload.workitems.map((item) => item.id).sort()).toEqual(["a1", "a2", "a3", "b1", "c1"].filter((id) => products.includes(id[0].toUpperCase())));
+      expect(closeMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("allows incremental refresh only after a full sync on the same local day", () => {
+      const fullSyncedAt = new Date(2026, 11, 1, 9, 0).toISOString();
+      const synced: PtracePayload = { products: [], workitems: [], syncedAt: fullSyncedAt, fullSyncedAt, openWorkitemIds: [] };
+      expect(canSyncIncrementally(synced, new Date(2026, 11, 1, 18, 0))).toBe(true);
+      expect(canSyncIncrementally(synced, new Date(2026, 11, 2, 9, 0))).toBe(false);
+      expect(canSyncIncrementally({ ...synced, fullSyncedAt: undefined }, new Date(2026, 11, 1, 10, 0))).toBe(false);
+      expect(canSyncIncrementally(null, new Date(2026, 11, 1, 10, 0))).toBe(false);
+    });
   });
 
   it("loads every child page and retains children when the parent is inaccessible", async () => {

@@ -42,6 +42,15 @@ export function millisecondsUntilNextAutoSync(now = new Date()) {
   return candidate.getTime() - now.getTime();
 }
 
+/** Scheduled syncs refresh incrementally while the latest full sync is from the same local day. */
+export function canSyncIncrementally(previous: PtracePayload | null, now = new Date()) {
+  if (!previous?.fullSyncedAt || !previous.openWorkitemIds) return false;
+  const fullSyncedAt = new Date(previous.fullSyncedAt);
+  return fullSyncedAt.getFullYear() === now.getFullYear()
+    && fullSyncedAt.getMonth() === now.getMonth()
+    && fullSyncedAt.getDate() === now.getDate();
+}
+
 export function dashboardErrorMessage(reason: unknown) {
   if (reason instanceof Error && reason.message.trim()) return reason.message;
   if (typeof reason === "string" && reason.trim()) return reason;
@@ -100,6 +109,8 @@ export function useDashboard() {
   const sessionEpochRef = useRef(0);
   const sessionActiveRef = useRef(true);
   const disconnectingRef = useRef(false);
+  // An interactive authorization may switch the ptrace account; scheduled syncs stay full until a full sync succeeds.
+  const incrementalBaselineRef = useRef(true);
 
   useEffect(() => () => {
     sessionEpochRef.current += 1;
@@ -129,7 +140,7 @@ export function useDashboard() {
     void ensureAssignmentNotificationPermission();
   }, [identityId]);
 
-  const sync = useCallback(async () => {
+  const sync = useCallback(async (options: { scheduled?: boolean } = {}) => {
     if (!isTauriRuntime()) {
       setMode("demo");
       setError("浏览器预览使用演示数据；请在 Tauri 桌面 App 中连接 ptrace。");
@@ -147,10 +158,15 @@ export function useDashboard() {
       const previousPayload = mode === "cache" || mode === "live" ? payload : null;
       const { loadPtracePayload } = await import("../../mcp/ptraceApi");
       if (!isCurrentSession()) return;
+      const incrementalFrom = options.scheduled && incrementalBaselineRef.current && canSyncIncrementally(previousPayload)
+        ? previousPayload
+        : null;
       const livePayload = await loadPtracePayload(() => {
+        incrementalBaselineRef.current = false;
         if (isCurrentSession()) setAuthorizationOpen(true);
-      });
+      }, { incrementalFrom });
       if (!isCurrentSession()) return;
+      if (livePayload.fullSyncedAt === livePayload.syncedAt) incrementalBaselineRef.current = true;
       setPayload(livePayload);
       const cacheSaved = savePayloadCache(livePayload);
       setMode("live");
@@ -198,7 +214,7 @@ export function useDashboard() {
           if (!disposed && sessionActiveRef.current && isAutoSyncTime(now)) {
             const { hasStoredPtraceSession } = await import("../../mcp/oauthProvider");
             if (await hasStoredPtraceSession()
-              && !disposed && sessionActiveRef.current && sessionEpoch === sessionEpochRef.current) await sync();
+              && !disposed && sessionActiveRef.current && sessionEpoch === sessionEpochRef.current) await sync({ scheduled: true });
           }
         } catch {
           // Scheduled sync failures are surfaced by sync; session checks remain silent.
